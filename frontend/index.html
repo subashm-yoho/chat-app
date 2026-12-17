@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Chat</title>
+<style>
+:root{color-scheme:light;--bg:#fff;--fg:#1a1a1a;--box:#f0f0f3;--me:#dbe8ff;--err:#b00020}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#151517;--fg:#eee;--box:#242428;--me:#1e3356;--err:#ff8a8a}}
+*{box-sizing:border-box}
+body{margin:0;height:100vh;display:flex;font:15px system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+aside{width:230px;padding:10px;background:var(--box);display:flex;flex-direction:column;gap:8px}
+#list{overflow:auto;flex:1}
+#list button{width:100%;text-align:left;margin-bottom:4px}
+#list .on{outline:2px solid #4c82f7}
+main{flex:1;display:flex;flex-direction:column;padding:10px;gap:8px;min-width:0}
+#msgs{flex:1;overflow:auto}
+.m{white-space:pre-wrap;padding:8px 12px;margin:6px 0;border-radius:8px;background:var(--box)}
+.user{background:var(--me);margin-left:15%}
+#status{min-height:1.4em}
+.err{color:var(--err)}
+.row{display:flex;gap:8px}
+input,textarea,button{font:inherit;padding:8px}
+textarea{flex:1;resize:none}
+</style>
+</head>
+<body>
+<aside>
+  <label>API key <input id="key" type="password" style="width:100%"></label>
+  <button id="save">Connect</button>
+  <button id="new">+ New chat</button>
+  <div id="list"></div>
+</aside>
+<main>
+  <div id="msgs"></div>
+  <div id="status" role="status"></div>
+  <div class="row">
+    <textarea id="text" rows="2" maxlength="4000" placeholder="Type a message"></textarea>
+    <button id="send">Send</button>
+    <button id="stop" hidden>Stop generating</button>
+  </div>
+</main>
+<script>
+const API = "http://127.0.0.1:8000";
+const $ = id => document.getElementById(id);
+let current = null, controller = null;
+$("key").value = sessionStorage.getItem("apiKey") || "";
+
+function status(text, isError) {
+  $("status").textContent = text;
+  $("status").className = isError ? "err" : "";
+}
+
+async function api(path, options = {}) {
+  let res;
+  try {
+    res = await fetch(API + path, {...options,
+      headers: {"X-API-Key": $("key").value, "Content-Type": "application/json"}});
+  } catch (e) {
+    if (e.name === "AbortError") throw e;
+    throw new Error("Cannot reach the server. Is it running?");
+  }
+  if (res.status === 401) throw new Error("Invalid API key");
+  if (res.status === 429) {
+    const min = Math.ceil((res.headers.get("Retry-After") || 60) / 60);
+    throw new Error(`Rate limit exceeded. Try again in ${min} min.`);
+  }
+  if (!res.ok) throw new Error(`Request failed (${res.status})`);
+  return res;
+}
+
+function addMessage(role, text) {
+  const div = document.createElement("div");
+  div.className = "m " + role;
+  div.textContent = text;
+  $("msgs").append(div);
+  $("msgs").scrollTop = $("msgs").scrollHeight;
+  return div;
+}
+
+async function loadSessions() {
+  const sessions = await (await api("/sessions")).json();
+  $("list").replaceChildren(...sessions.map(s => {
+    const b = document.createElement("button");
+    b.textContent = new Date(s.created_at).toLocaleString() + " · " + s.id.slice(0, 4);
+    b.className = s.id === current ? "on" : "";
+    b.onclick = () => run(() => openSession(s.id));
+    return b;
+  }));
+}
+
+async function openSession(id) {
+  status("Loading…");
+  const messages = await (await api(`/sessions/${id}/messages`)).json();
+  current = id;
+  $("msgs").replaceChildren();
+  messages.forEach(m => addMessage(m.role, m.content));
+  await loadSessions();
+  status("");
+}
+
+async function newSession() {
+  const s = await (await api("/sessions", {method: "POST"})).json();
+  await openSession(s.id);
+}
+
+async function send() {
+  const text = $("text").value.trim();
+  if (!text || controller) return;
+  controller = new AbortController();
+  busy(true);
+  let reply;
+  try {
+    if (!current) await newSession();
+    status("Thinking…");
+    const res = await api(`/sessions/${current}/chat`, {method: "POST",
+      body: JSON.stringify({message: text}), signal: controller.signal});
+    $("text").value = "";
+    addMessage("user", text);
+    reply = addMessage("assistant", "");
+    const reader = res.body.getReader(), decoder = new TextDecoder();
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      reply.textContent += decoder.decode(value, {stream: true});
+      $("msgs").scrollTop = $("msgs").scrollHeight;
+      status("Generating…");
+    }
+    if (reply.textContent.includes("AI service is unavailable")) reply.classList.add("err");
+    status("");
+  } catch (e) {
+    if (e.name === "AbortError") status("Stopped.");
+    else status(e.message, true);
+  } finally {
+    controller = null;
+    busy(false);
+  }
+}
+
+function busy(on) {
+  $("send").disabled = $("new").disabled = $("save").disabled = on;
+  $("list").inert = on;
+  $("stop").hidden = !on;
+}
+
+async function run(fn) {
+  try { await fn(); } catch (e) { status(e.message, true); }
+}
+
+$("save").onclick = () => run(async () => {
+  sessionStorage.setItem("apiKey", $("key").value);
+  current = null;
+  $("msgs").replaceChildren();
+  $("list").replaceChildren();
+  await loadSessions();
+  status("Connected.");
+});
+$("new").onclick = () => run(newSession);
+$("send").onclick = send;
+$("stop").onclick = () => controller && controller.abort();
+$("text").onkeydown = e => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+};
+</script>
+</body>
+</html>

@@ -2,6 +2,7 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
@@ -29,6 +30,13 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="AI Chat App", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5500", "http://127.0.0.1:5500"],
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["X-API-Key", "Content-Type"],
+    expose_headers=["Retry-After"],
+)
 
 
 def get_owned_session(session_id: str, db: Session = Depends(get_db),
@@ -46,6 +54,15 @@ def create_session(db: Session = Depends(get_db),
     db.add(chat)
     db.commit()
     return {"id": chat.id, "created_at": chat.created_at}
+
+
+@app.get("/sessions")
+def list_sessions(db: Session = Depends(get_db),
+                  key_hash: str = Depends(require_api_key)):
+    rows = db.scalars(select(ChatSession)
+                      .where(ChatSession.api_key_hash == key_hash)
+                      .order_by(ChatSession.created_at.desc()))
+    return [{"id": c.id, "created_at": c.created_at} for c in rows]
 
 
 @app.get("/sessions/{session_id}/messages")
